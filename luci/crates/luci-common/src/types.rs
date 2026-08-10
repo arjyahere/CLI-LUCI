@@ -128,15 +128,45 @@ impl InviteCode {
         let uuid = Uuid::new_v4();
         let bytes = uuid.as_bytes();
         let encoded = base64url_encode(bytes);
-        // Take first 15 characters and format with dot separator
-        // Base64url alphabet: A-Z, a-z, 0-9, -, _
-        // Dot is NOT in base64url, so we use it as separator to avoid ambiguity
         let part1 = &encoded[0..4];
         let part2 = &encoded[4..8];
         let part3 = &encoded[8..12];
         let part4 = &encoded[12..15];
-        let formatted = format!("{}.{}.{}.{}", part1, part2, part3, part4);
-        Self(formatted)
+        Self(format!("{}.{}.{}.{}", part1, part2, part3, part4))
+    }
+
+    pub fn with_addr(addr: &str) -> Self {
+        let mut code = Self::new();
+        let addr = addr.trim();
+        if !addr.is_empty() {
+            code.0 = format!("{}@{}", code.0, addr);
+        }
+        code
+    }
+
+    pub fn with_addr_and_fingerprint(addr: &str, fingerprint: &str) -> Self {
+        let mut code = Self::with_addr(addr);
+        let fp = fingerprint.trim();
+        if !fp.is_empty() {
+            code.0 = format!("{}#{}", code.0, fp);
+        }
+        code
+    }
+
+    pub fn addr(&self) -> Option<&str> {
+        self.0
+            .split_once('@')
+            .map(|(_, a)| a)
+            .map(|a| a.split_once('#').map(|(addr, _)| addr).unwrap_or(a))
+            .filter(|a| !a.is_empty())
+    }
+
+    pub fn fingerprint(&self) -> Option<&str> {
+        self.0.split_once('#').map(|(_, fp)| fp).filter(|fp| !fp.is_empty())
+    }
+
+    pub fn code_part(&self) -> &str {
+        self.0.split_once('@').map(|(c, _)| c).unwrap_or(&self.0)
     }
 
     pub fn encode(&self) -> &str {
@@ -144,8 +174,8 @@ impl InviteCode {
     }
 
     pub fn decode(s: &str) -> Result<Self, String> {
-        // Expected format: "XXXX.XXXX.XXX" (4.4.4.3 with dot separator)
-        let parts: Vec<&str> = s.split('.').collect();
+        let (code, addr) = s.split_once('@').unwrap_or((s, ""));
+        let parts: Vec<&str> = code.split('.').collect();
         if parts.len() != 4 {
             return Err("Invalid invite code format".to_string());
         }
@@ -154,14 +184,14 @@ impl InviteCode {
             return Err("Invalid invite code length".to_string());
         }
         let truncated = &cleaned[..15];
-        let formatted = format!(
-            "{}.{}.{}.{}",
-            &truncated[0..4],
-            &truncated[4..8],
-            &truncated[8..12],
-            &truncated[12..15]
-        );
-        Ok(Self(formatted))
+        let formatted = format!("{}.{}.{}.{}", &truncated[0..4], &truncated[4..8], &truncated[8..12], &truncated[12..15]);
+        let full = if addr.trim().is_empty() { formatted } else { format!("{}@{}", formatted, addr.trim()) };
+        Ok(Self(full))
+    }
+
+    pub fn matches(&self, other: &str) -> bool {
+        let other_code = other.split_once('@').map(|(c, _)| c).unwrap_or(other);
+        self.code_part() == other_code
     }
 }
 
@@ -458,6 +488,7 @@ pub struct Job {
     pub assigned_node: Option<NodeId>,
     pub requirements: JobRequirements,
     pub script_path: Option<String>,
+    #[serde(default)]
     pub script_content: Option<String>,
     pub args: Vec<String>,
     pub env: std::collections::HashMap<String, String>,

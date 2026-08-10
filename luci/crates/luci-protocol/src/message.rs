@@ -4,6 +4,8 @@ use luci_common::{
 };
 use serde::{Deserialize, Serialize};
 
+pub const PROTOCOL_VERSION: u32 = 2;
+
 // ============================================================================
 // Protocol Messages
 // ============================================================================
@@ -96,6 +98,12 @@ pub enum Payload {
         os: String,
         arch: String,
         capabilities: Vec<String>,
+        /// Port this node listens on for peer connections. The TCP source port
+        /// of the announcing connection is ephemeral and cannot be dialled back.
+        #[serde(default)]
+        node_port: u16,
+        #[serde(default)]
+        protocol_version: u32,
     },
     
     Goodbye {
@@ -187,6 +195,11 @@ pub enum Payload {
         hostname: String,
         os: String,
         arch: String,
+        /// See `Announce::node_port`.
+        #[serde(default)]
+        node_port: u16,
+        #[serde(default)]
+        protocol_version: u32,
     },
     
     JoinResponse {
@@ -339,6 +352,7 @@ pub fn announce_message(
     os: &str,
     arch: &str,
     capabilities: Vec<String>,
+    node_port: u16,
 ) -> ProtocolMessage {
     ProtocolMessage::new(
         sender_id,
@@ -350,6 +364,8 @@ pub fn announce_message(
             os: os.to_string(),
             arch: arch.to_string(),
             capabilities,
+            node_port,
+            protocol_version: PROTOCOL_VERSION,
         },
     )
 }
@@ -406,6 +422,7 @@ pub fn join_request_message(
     hostname: &str,
     os: &str,
     arch: &str,
+    node_port: u16,
 ) -> ProtocolMessage {
     ProtocolMessage::new(
         sender_id,
@@ -416,6 +433,8 @@ pub fn join_request_message(
             hostname: hostname.to_string(),
             os: os.to_string(),
             arch: arch.to_string(),
+            node_port,
+            protocol_version: PROTOCOL_VERSION,
         },
     )
 }

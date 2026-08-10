@@ -11,6 +11,14 @@ use std::time::Duration;
 
 /// Helper to create a Config for testing
 fn make_test_config(name: &str, data_dir: &PathBuf, node_port: u16, daemon_port: u16) -> Config {
+    // Redirect Config::save/load to a temp file so a join/create in any test
+    // can never overwrite the real user config.json.
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let dir = std::env::temp_dir().join(format!("luci-test-cfg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).ok();
+        std::env::set_var("LUCI_CONFIG_PATH", dir.join("config.json"));
+    });
     Config {
         node_id: NodeId::new(),
         node_name: name.to_string(),
@@ -26,8 +34,6 @@ fn make_test_config(name: &str, data_dir: &PathBuf, node_port: u16, daemon_port:
         max_jobs: 4,
         auth_token: uuid::Uuid::new_v4().to_string(),
         tls_enabled: false,
-        metrics_port: daemon_port + 100,
-        peers: vec![],
         node_public_key: None,
     }
 }
@@ -52,6 +58,7 @@ async fn start_test_daemon(
     let peers = d.network.peers.clone();
     let config = d.config.clone();
     let tls_acceptor = d.network.tls_acceptor();
+    let network = d.network.clone();
 
     tokio::spawn(async move {
         let node_id = config.node_id.clone();
@@ -62,6 +69,7 @@ async fn start_test_daemon(
                     let peers = peers.clone();
                     let state_clone = state.clone();
                     let acceptor = tls_acceptor.clone();
+                    let network = network.clone();
                     tokio::spawn(async move {
                         NetworkManager::handle_connection(
                             stream,
@@ -70,6 +78,7 @@ async fn start_test_daemon(
                             peers,
                             state_clone,
                             acceptor,
+                            network,
                         ).await;
                     });
                 }
@@ -142,6 +151,8 @@ async fn connect_daemons(sender: &Daemon, receiver: &Daemon) {
             os: std::env::consts::OS.to_string(),
             arch: std::env::consts::ARCH.to_string(),
             capabilities: vec![],
+            node_port: sender.config.node_port,
+            protocol_version: 0,
         },
     );
     sender.network.send_message_to_peer(&receiver_addr, &msg).await.unwrap();
@@ -158,6 +169,8 @@ async fn connect_daemons(sender: &Daemon, receiver: &Daemon) {
             os: std::env::consts::OS.to_string(),
             arch: std::env::consts::ARCH.to_string(),
             capabilities: vec![],
+            node_port: receiver.config.node_port,
+            protocol_version: 0,
         },
     );
     receiver.network.send_message_to_peer(&sender_addr, &msg).await.unwrap();

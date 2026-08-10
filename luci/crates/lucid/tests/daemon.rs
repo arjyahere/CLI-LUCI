@@ -4,7 +4,8 @@ use std::net::TcpStream;
 use std::time::Duration;
 
 fn send_request(port: u16, command: IpcCommand) -> Option<IpcResponse> {
-    let request = IpcRequest::new(command);
+    let mut request = IpcRequest::new(command);
+    request.auth_token = Some(Config::load().unwrap_or_default().auth_token);
     let request_json = serde_json::to_string(&request).ok()?;
 
     let addr = format!("127.0.0.1:{}", port);

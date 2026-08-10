@@ -17,10 +17,8 @@ use luci_common::{
 };
 use luci_protocol::{ProtocolMessage, MessageType, Payload};
 use std::collections::HashMap;
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::net::TcpStream;
 use tokio::sync::RwLock;
 
 use crate::ipc_server::IpcServer;
@@ -36,6 +34,7 @@ pub struct Daemon {
     pub resource_collector: ResourceCollector,
     pub scheduler: Scheduler,
     pub network: NetworkManager,
+    pub proxy_handle: Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<anyhow::Result<()>>>>>,
 }
 
 pub struct DaemonState {
@@ -178,6 +177,10 @@ impl DaemonState {
 
 impl Daemon {
     pub async fn new(config: Config) -> Result<Self> {
+        // Both the `lucid` and `luci` entry points install this, but callers
+        // embedding the library (tests) do not, and rustls panics without it.
+        rustls::crypto::ring::default_provider().install_default().ok();
+
         let state = Arc::new(RwLock::new(DaemonState::new(&config.node_id.to_string(), config.max_jobs, &config.data_dir)));
         let resource_collector = ResourceCollector::new(config.node_id.clone());
         let scheduler = Scheduler::new();
@@ -186,14 +189,12 @@ impl Daemon {
         let network = if config.tls_enabled {
             let tls_config = config.tls_config();
             tls_config.ensure_certs().context("Failed to initialize TLS certificates")?;
-            
+
             let server_config = tls_config.load_server_config()
                 .context("Failed to load TLS server config")?;
-            let client_config = tls_config.load_client_config()
-                .context("Failed to load TLS client config")?;
-            
+
             tracing::info!("TLS enabled for node-to-node communication");
-            NetworkManager::with_tls(config.node_port, server_config, client_config)
+            NetworkManager::with_tls(config.node_port, server_config, tls_config)
         } else {
             tracing::warn!("TLS disabled - node-to-node traffic is unencrypted");
             NetworkManager::new(config.node_port)
@@ -205,6 +206,7 @@ impl Daemon {
             resource_collector,
             scheduler,
             network,
+            proxy_handle: Arc::new(tokio::sync::Mutex::new(None)),
         })
     }
 
@@ -275,7 +277,6 @@ impl Daemon {
         // Start discovery service
         let discovery_config = config.clone();
         let discovery_state = state.clone();
-        let discovery_peers = daemon.network.peers.clone();
         let discovery_handle = tokio::spawn(async move {
             let discovery = match DiscoveryService::new(
                 discovery_config.node_id.to_string(),
@@ -293,7 +294,6 @@ impl Daemon {
             // Start listening for peers
             let discovery_clone = discovery.clone();
             let listen_state = discovery_state.clone();
-            let listen_peers = discovery_peers.clone();
             tokio::spawn(async move {
                 if let Err(e) = discovery_clone.listen_for_peers().await {
                     tracing::error!("Discovery listen error: {}", e);
@@ -320,12 +320,10 @@ impl Daemon {
                         continue;
                     }
 
+                    // Known nodes stay fresh only through TCP messages
+                    // (heartbeat/announce). A UDP broadcast alone must not
+                    // report a node Online — its TCP link may be dead.
                     if state.nodes.contains_key(&NodeId::from(peer.node_id.as_str())) {
-                        // Already known, update last_heartbeat
-                        if let Some(node) = state.nodes.get_mut(&NodeId::from(peer.node_id.as_str())) {
-                            node.last_heartbeat = chrono::Utc::now();
-                            node.status = NodeStatus::Online;
-                        }
                         continue;
                     }
 
@@ -338,7 +336,8 @@ impl Daemon {
                     let peer_arch = peer.arch.clone();
                     let addr_str = format!("{}:{}", peer_ip, peer.tcp_port);
 
-                    // Add to nodes immediately
+                    // Add to nodes as discovered only. Do not mark Online until a
+                    // real TCP/TLS message proves the link (announce/heartbeat/join).
                     state.nodes.insert(
                         NodeId::from(peer_id.as_str()),
                         NodeState {
@@ -349,10 +348,10 @@ impl Daemon {
                                 os: peer_os.clone(),
                                 arch: peer_arch.clone(),
                                 ip_address: Some(peer_ip.clone()),
-                        mac_address: None,
+                                mac_address: None,
                                 created_at: chrono::Utc::now(),
                             },
-                            status: NodeStatus::Online,
+                            status: NodeStatus::Offline,
                             resources: None,
                             last_heartbeat: chrono::Utc::now(),
                             connected_at: chrono::Utc::now(),
@@ -360,34 +359,6 @@ impl Daemon {
                     );
 
                     tracing::info!("New peer discovered: {} ({}) at {}", peer_name, peer_id, addr_str);
-
-                    // Spawn connection handler
-                    let peer_peers = listen_peers.clone();
-                    let peer_state = listen_state.clone();
-                    tokio::spawn(async move {
-                        let addr: SocketAddr = match addr_str.parse() {
-                            Ok(a) => a,
-                            Err(_) => {
-                                tracing::error!("Invalid address: {}", addr_str);
-                                return;
-                            }
-                        };
-                        match TcpStream::connect(addr).await {
-                            Ok(stream) => {
-                                NetworkManager::handle_connection(
-                                    stream,
-                                    addr,
-                                    peer_id.clone(),
-                                    peer_peers,
-                                    peer_state,
-                                    None, // No TLS for LAN discovery
-                                ).await;
-                            }
-                            Err(e) => {
-                                tracing::debug!("Failed to connect to {}: {}", addr, e);
-                            }
-                        }
-                    });
                 }
 
                 // Check for stale peers (no heartbeat for 60 seconds)
@@ -540,8 +511,10 @@ impl Daemon {
         let heartbeat_network = daemon.network.clone();
         let heartbeat_handle = tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(10));
+            let mut ticks: u64 = 0;
             loop {
                 interval.tick().await;
+                ticks += 1;
 
                 let state = heartbeat_state.read().await;
                 let local_resources = state.nodes.get(&heartbeat_config.node_id)
@@ -549,15 +522,53 @@ impl Daemon {
                 drop(state);
 
                 if let Some(resources) = local_resources {
-                    for peer in heartbeat_peers.iter() {
-                        let addr = format!("{}:{}", peer.addr.ip(), peer.addr.port());
+                    // Collect addresses first: awaiting network IO while holding
+                    // a DashMap guard blocks every other task touching the map
+                    // and can stall the whole runtime.
+                    let addrs: Vec<String> = heartbeat_peers
+                        .iter()
+                        .map(|p| format!("{}:{}", p.addr.ip(), p.addr.port()))
+                        .collect();
+
+                    // Every ~60s re-announce our listening port. A peer that
+                    // restarted has an empty peer map and can only learn our
+                    // dialable address from an Announce.
+                    if ticks % 6 == 0 {
+                        // Drop peers silent for >5 minutes; they'll re-add on announce.
+                        let cutoff = chrono::Utc::now() - chrono::Duration::minutes(5);
+                        let stale: Vec<String> = heartbeat_peers.iter()
+                            .filter(|p| p.last_heartbeat < cutoff)
+                            .map(|p| p.key().clone())
+                            .collect();
+                        for id in stale {
+                            tracing::info!("Removing stale peer {} (no heartbeat >5m)", id);
+                            heartbeat_peers.remove(&id);
+                        }
+
+                        let announce = luci_protocol::message::announce_message(
+                            &heartbeat_config.node_id.to_string(),
+                            &heartbeat_config.node_id.to_string(),
+                            &heartbeat_config.node_name,
+                            &hostname::get().map(|h| h.to_string_lossy().to_string())
+                                .unwrap_or_else(|_| "unknown".to_string()),
+                            std::env::consts::OS,
+                            std::env::consts::ARCH,
+                            Vec::new(),
+                            heartbeat_config.node_port,
+                        );
+                        for addr in &addrs {
+                            let _ = heartbeat_network.send_message_to_peer(addr, &announce).await;
+                        }
+                    }
+
+                    for addr in addrs {
                         if let Err(e) = heartbeat_network.send_heartbeat(
                             &addr,
                             &heartbeat_config.node_id.to_string(),
                             resources.clone(),
                             "online",
                         ).await {
-                            tracing::debug!("Failed to send heartbeat to {}: {}", peer.key(), e);
+                            tracing::debug!("Failed to send heartbeat to {}: {}", addr, e);
                         }
                     }
                 }
@@ -577,6 +588,7 @@ impl Daemon {
         let net_peers = daemon.network.peers.clone();
         let peers_for_shutdown = daemon.network.peers.clone();
         let tls_acceptor = daemon.network.tls_acceptor();
+        let net_network = daemon.network.clone();
         let network_handle = tokio::spawn(async move {
             let node_id = net_config.node_id.clone();
             loop {
@@ -586,6 +598,7 @@ impl Daemon {
                         let peers = net_peers.clone();
                         let state_clone = net_state.clone();
                         let acceptor = tls_acceptor.clone();
+                        let network = net_network.clone();
                         tokio::spawn(async move {
                             NetworkManager::handle_connection(
                                 stream,
@@ -594,6 +607,7 @@ impl Daemon {
                                 peers,
                                 state_clone,
                                 acceptor,
+                                network,
                             ).await;
                         });
                     }
@@ -709,13 +723,22 @@ impl Daemon {
     pub async fn create_network(&self, name: &str) -> (String, InviteCode) {
         let mut state = self.state.write().await;
         let network_id = luci_common::NetworkId::new();
-        let invite_code = InviteCode::new();
+        let addr = get_local_ip().map(|ip| format!("{}:{}", ip, self.config.node_port));
+        let fp = self.config.tls_config().cert_fingerprint().ok();
+        let invite_code = match (addr.as_deref(), fp.as_deref()) {
+            (Some(a), Some(fp)) => InviteCode::with_addr_and_fingerprint(a, fp),
+            (Some(a), None) => InviteCode::with_addr(a),
+            _ => InviteCode::new(),
+        };
 
         state.network_id = Some(network_id.to_string());
         state.network_name = Some(name.to_string());
         state.invite_code = Some(invite_code.clone());
 
         let node_id = self.config.node_id.clone();
+        let existing = state.nodes.get(&node_id);
+        let resources = existing.and_then(|n| n.resources.clone());
+        let connected_at = existing.map(|n| n.connected_at).unwrap_or_else(chrono::Utc::now);
         state.nodes.insert(
             node_id.clone(),
             NodeState {
@@ -727,14 +750,14 @@ impl Daemon {
                         .unwrap_or_else(|_| "unknown".to_string()),
                     os: std::env::consts::OS.to_string(),
                     arch: std::env::consts::ARCH.to_string(),
-                    ip_address: None,
-                        mac_address: None,
+                    ip_address: get_local_ip(),
+                    mac_address: get_local_mac(),
                     created_at: chrono::Utc::now(),
                 },
                 status: NodeStatus::Online,
-                resources: None,
+                resources,
                 last_heartbeat: chrono::Utc::now(),
-                connected_at: chrono::Utc::now(),
+                connected_at,
             },
         );
 
@@ -749,30 +772,149 @@ impl Daemon {
     }
 
     pub async fn join_network(&self, invite_code: &str) -> Result<(), String> {
-        // Parse the invite code (format: "XXXX.XXXX.XXX")
         let parsed_code = InviteCode::decode(invite_code)
             .map_err(|e| format!("Invalid invite code: {}", e))?;
-        
-        // Generate a deterministic network_id from the invite code
+        let host_addr = parsed_code.addr().map(|s| s.to_string());
+
         use std::collections::hash_map::DefaultHasher;
         use std::hash::{Hash, Hasher};
         let mut hasher = DefaultHasher::new();
-        invite_code.hash(&mut hasher);
+        parsed_code.code_part().hash(&mut hasher);
         let network_id = format!("{:016x}", hasher.finish());
-        
-        let mut state = self.state.write().await;
-        state.network_id = Some(network_id.clone());
-        state.network_name = Some(format!("network-{}", &network_id[..8]));
-        state.invite_code = Some(parsed_code);
-        
-        // Update config with new network settings
+
+        {
+            let mut state = self.state.write().await;
+            state.network_id = Some(network_id.clone());
+            state.network_name = Some(format!("network-{}", &network_id[..8]));
+            state.invite_code = Some(parsed_code.clone());
+
+            // Ensure this node is present in its own device list.
+            let node_id = self.config.node_id.clone();
+            let existing = state.nodes.get(&node_id);
+            let resources = existing.and_then(|n| n.resources.clone());
+            let connected_at = existing.map(|n| n.connected_at).unwrap_or_else(chrono::Utc::now);
+            state.nodes.insert(
+                node_id.clone(),
+                NodeState {
+                    info: luci_common::NodeInfo {
+                        node_id,
+                        name: self.config.node_name.clone(),
+                        hostname: hostname::get()
+                            .map(|h| h.to_string_lossy().to_string())
+                            .unwrap_or_else(|_| "unknown".to_string()),
+                        os: std::env::consts::OS.to_string(),
+                        arch: std::env::consts::ARCH.to_string(),
+                        ip_address: get_local_ip(),
+                        mac_address: get_local_mac(),
+                        created_at: chrono::Utc::now(),
+                    },
+                    status: NodeStatus::Online,
+                    resources,
+                    last_heartbeat: chrono::Utc::now(),
+                    connected_at,
+                },
+            );
+        }
+
         let mut config = self.config.clone();
         config.network_id = Some(network_id.clone());
         config.network_name = Some(format!("network-{}", &network_id[..8]));
         if let Err(e) = config.save() {
             tracing::warn!("Failed to save config after joining network: {}", e);
         }
-        
+
+        if let Some(addr) = host_addr {
+            let local_resources = Some(self.resource_collector.collect().await);
+            let join_msg = ProtocolMessage::new(
+                &self.config.node_id.to_string(),
+                MessageType::JoinRequest,
+                Payload::JoinRequest {
+                    invite_code: parsed_code.to_string(),
+                    node_name: self.config.node_name.clone(),
+                    hostname: hostname::get().map(|h| h.to_string_lossy().to_string()).unwrap_or_else(|_| "unknown".to_string()),
+                    os: std::env::consts::OS.to_string(),
+                    arch: std::env::consts::ARCH.to_string(),
+                    node_port: self.config.node_port,
+                    protocol_version: luci_protocol::PROTOCOL_VERSION,
+                },
+            );
+            let response = self.network
+                .send_request_pinned(&addr, &join_msg, parsed_code.fingerprint())
+                .await
+                .map_err(|e| format!("Failed to connect to host {}: {}", addr, e))?;
+
+            match response.payload {
+                Payload::JoinResponse { success: true, node_id: Some(host_node_id), network_id: host_network_id, .. } => {
+                    if !host_network_id.is_empty() {
+                        let mut state = self.state.write().await;
+                        state.network_id = Some(host_network_id.clone());
+                        let mut cfg = self.config.clone();
+                        cfg.network_id = Some(host_network_id);
+                        let _ = cfg.save();
+                    }
+                    if let Ok(sock) = addr.parse() {
+                        self.network.peers.insert(host_node_id.clone(), crate::daemon::network::PeerConnection {
+                            node_id: host_node_id.clone(),
+                            addr: sock,
+                            last_heartbeat: chrono::Utc::now(),
+                            resources: None,
+                        });
+                    }
+                    let host_nid = NodeId::from(host_node_id.as_str());
+                    let mut state = self.state.write().await;
+                    state.nodes.entry(host_nid.clone()).or_insert_with(|| NodeState {
+                        info: luci_common::NodeInfo {
+                            node_id: host_nid,
+                            name: host_node_id.clone(),
+                            hostname: String::new(),
+                            os: String::new(),
+                            arch: String::new(),
+                            ip_address: addr.split(':').next().map(|s| s.to_string()),
+                            mac_address: None,
+                            created_at: chrono::Utc::now(),
+                        },
+                        status: NodeStatus::Online,
+                        resources: None,
+                        last_heartbeat: chrono::Utc::now(),
+                        connected_at: chrono::Utc::now(),
+                    });
+                    drop(state);
+
+                    let announce = ProtocolMessage::new(
+                        &self.config.node_id.to_string(),
+                        MessageType::Announce,
+                        Payload::Announce {
+                            node_id: self.config.node_id.to_string(),
+                            node_name: self.config.node_name.clone(),
+                            hostname: hostname::get().map(|h| h.to_string_lossy().to_string()).unwrap_or_else(|_| "unknown".to_string()),
+                            os: std::env::consts::OS.to_string(),
+                            arch: std::env::consts::ARCH.to_string(),
+                            capabilities: Vec::new(),
+                            node_port: self.config.node_port,
+                            protocol_version: luci_protocol::PROTOCOL_VERSION,
+                        },
+                    );
+                    let _ = self.network.send_message_to_peer(&addr, &announce).await;
+                    if let Some(res) = local_resources {
+                        let hb = luci_protocol::message::heartbeat_message(&self.config.node_id.to_string(), res, "Online");
+                        let _ = self.network.send_message_to_peer(&addr, &hb).await;
+                    }
+                }
+                Payload::JoinResponse { success: false, error, .. } => {
+                    return Err(error.unwrap_or_else(|| "Join rejected".to_string()));
+                }
+                _ => return Err("Unexpected response from host".to_string()),
+            }
+        } else {
+            // Without an address there is nothing to join: the code would only
+            // set local state and report a success that connected to nobody.
+            return Err(
+                "This invite code has no host address. Ask the host to run /create \
+                 again after updating Luci, then use the fresh code."
+                    .to_string(),
+            );
+        }
+
         tracing::info!("Joined network {}", network_id);
         Ok(())
     }
@@ -782,18 +924,21 @@ impl Daemon {
         
         // Send LeaveNotification to all connected peers
         {
-            for peer in self.network.peers.iter() {
-                let addr = format!("{}:{}", peer.addr.ip(), peer.addr.port());
-                let leave_msg = ProtocolMessage::new(
-                    &self.config.node_id.to_string(),
-                    MessageType::LeaveNotification,
-                    Payload::LeaveNotification {
-                        node_id: self.config.node_id.to_string(),
-                        reason: "Node leaving network".to_string(),
-                    },
-                );
+            // Collect first — never await while holding a DashMap guard.
+            let addrs: Vec<String> = self.network.peers.iter()
+                .map(|p| format!("{}:{}", p.addr.ip(), p.addr.port()))
+                .collect();
+            let leave_msg = ProtocolMessage::new(
+                &self.config.node_id.to_string(),
+                MessageType::LeaveNotification,
+                Payload::LeaveNotification {
+                    node_id: self.config.node_id.to_string(),
+                    reason: "Node leaving network".to_string(),
+                },
+            );
+            for addr in addrs {
                 if let Err(e) = self.network.send_message_to_peer(&addr, &leave_msg).await {
-                    tracing::debug!("Failed to send leave notification to {}: {}", peer.key(), e);
+                    tracing::debug!("Failed to send leave notification to {}: {}", addr, e);
                 }
             }
         }
@@ -880,35 +1025,46 @@ impl Daemon {
                 // Remote node - auto-sync files then send job
                 tracing::info!("Sending job {} to remote node {}", job_id, node_id);
 
-                // Find peer address
-                let peer_addr = state.nodes.get(&node_id)
-                    .and_then(|n| n.info.ip_address.as_ref())
-                    .map(|ip| format!("{}:{}", ip, self.config.node_port));
+                // Find peer address: the announced listening port, not the
+                // local node's port applied to a foreign IP.
+                let peer_addr = self
+                    .network
+                    .peers
+                    .get(&node_id.to_string())
+                    .map(|p| p.addr.to_string())
+                    .or_else(|| {
+                        state
+                            .nodes
+                            .get(&node_id)
+                            .and_then(|n| n.info.ip_address.as_ref())
+                            .map(|ip| format!("{}:{}", ip, self.config.node_port))
+                    });
 
                 if let Some(addr) = peer_addr {
-                    let addr_clone = addr.clone();
                     let job_clone = job.clone();
                     let node_id_clone = self.config.node_id.to_string();
                     let network = self.network.clone();
                     let state_ref = self.state.clone();
                     drop(state);
 
-                    // AUTO-SYNC: If job has a script path, sync the file to remote node
-                    if let Some(ref script_path) = job_clone.script_path {
-                        let source_path = std::path::Path::new(script_path);
-                        if source_path.exists() {
-                            tracing::info!("Auto-syncing {} to node {}", script_path, node_id_clone);
-                            // Create temp working dir on remote node
-                            let remote_work_dir = format!("/tmp/luci-jobs/{}", job_clone.id);
-                            let _ = self.sync_files(
-                                source_path.parent().unwrap_or(source_path).to_str().unwrap_or("."),
-                                &addr_clone,
-                                &remote_work_dir,
-                            ).await;
+                    // Scripts travel inside the job (script_content) and are
+                    // materialized on the receiver. If a local file was not
+                    // shipped (e.g. >1MB), the remote node cannot read this path.
+                    if job_clone.script_content.is_none() {
+                        if let Some(ref p) = job_clone.script_path {
+                            if std::path::Path::new(p).exists() {
+                                tracing::error!("Remote job {} missing script content for local file {}", job_id, p);
+                                let mut state = state_ref.write().await;
+                                if let Some(j) = state.jobs.get_mut(&job_id) {
+                                    j.status = luci_common::JobStatus::Failed;
+                                    j.error = Some("Script was not shipped to the remote node (file too large). Use a smaller script or sync the folder first.".to_string());
+                                }
+                                return job_id;
+                            }
                         }
                     }
 
-                    match network.send_job_to_peer(&addr_clone, &node_id_clone, &job_clone).await {
+                    match network.send_job_to_peer(&addr, &node_id_clone, &job_clone).await {
                         Ok(()) => {
                             tracing::info!("Job {} sent to remote node {}", job_id, node_id);
                         }

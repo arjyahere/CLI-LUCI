@@ -6,19 +6,6 @@ use std::path::PathBuf;
 
 const APP_NAME: &str = "luci";
 
-/// Configuration for a remote peer
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PeerConfig {
-    pub id: String,
-    pub name: String,
-    pub host: String,
-    pub port: u16,
-    pub public_key: Option<String>,
-    pub cert_fingerprint: Option<String>,
-    #[serde(default)]
-    pub auto_connect: bool,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     pub node_id: NodeId,
@@ -35,12 +22,8 @@ pub struct Config {
     pub max_jobs: usize,
     #[serde(default = "default_auth_token")]
     pub auth_token: String,
-    #[serde(default)]
+    #[serde(default = "default_tls_enabled")]
     pub tls_enabled: bool,
-    #[serde(default = "default_metrics_port")]
-    pub metrics_port: u16,
-    #[serde(default)]
-    pub peers: Vec<PeerConfig>,
     #[serde(default)]
     pub node_public_key: Option<String>,
 }
@@ -49,8 +32,8 @@ fn default_auth_token() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
-fn default_metrics_port() -> u16 {
-    9530
+fn default_tls_enabled() -> bool {
+    true
 }
 
 impl Default for Config {
@@ -74,8 +57,6 @@ impl Default for Config {
             max_jobs: 4,
             auth_token: default_auth_token(),
             tls_enabled: true,
-            metrics_port: default_metrics_port(),
-            peers: Vec::new(),
             node_public_key: None,
         }
     }
@@ -92,9 +73,15 @@ impl Config {
 
         let content = fs::read_to_string(&path)
             .with_context(|| format!("Failed to read config at {:?}", path))?;
-        let config: Self = serde_json::from_str(&content)
-            .with_context(|| format!("Failed to parse config at {:?}", path))?;
-        Ok(config)
+        Self::from_json_str(&content)
+            .with_context(|| format!("Failed to parse config at {:?}", path))
+    }
+
+    fn from_json_str(content: &str) -> Result<Self> {
+        // Strip UTF-8 BOM: editors and PowerShell `Set-Content -Encoding UTF8` add one,
+        // and serde_json rejects it, which would silently kill the daemon at startup.
+        let content = content.trim_start_matches('\u{feff}');
+        Ok(serde_json::from_str(content)?)
     }
 
     pub fn save(&self) -> Result<()> {
@@ -107,6 +94,17 @@ impl Config {
             .context("Failed to serialize config")?;
         fs::write(&path, content)
             .with_context(|| format!("Failed to write config to {:?}", path))?;
+        // The config holds the IPC auth token; keep it owner-only so other
+        // local users cannot control this node's daemon.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        }
+        #[cfg(windows)]
+        {
+            restrict_windows_acl(&path);
+        }
         Ok(())
     }
 
@@ -137,30 +135,6 @@ impl Config {
     /// Get TLS configuration
     pub fn tls_config(&self) -> crate::tls::TlsConfig {
         crate::tls::TlsConfig::new(&self.data_dir)
-    }
-
-    /// Add a peer to the configuration
-    pub fn add_peer(&mut self, peer: PeerConfig) -> Result<()> {
-        // Remove existing peer with same id
-        self.peers.retain(|p| p.id != peer.id);
-        self.peers.push(peer);
-        self.save()
-    }
-
-    /// Remove a peer by id
-    pub fn remove_peer(&mut self, peer_id: &str) -> Result<()> {
-        self.peers.retain(|p| p.id != peer_id);
-        self.save()
-    }
-
-    /// Get a peer by id
-    pub fn get_peer(&self, peer_id: &str) -> Option<&PeerConfig> {
-        self.peers.iter().find(|p| p.id == peer_id)
-    }
-
-    /// Get all peers
-    pub fn list_peers(&self) -> &[PeerConfig] {
-        &self.peers
     }
 
     /// Generate Ed25519 keypair for node identity
@@ -207,6 +181,15 @@ impl Config {
 }
 
 fn config_path() -> PathBuf {
+    // Tests and portable installs point this at their own file; everything
+    // else uses the per-user default. Without this seam, any Config::save()
+    // from a test overwrites the real user config (it happened once: a join
+    // test replaced the user's ports, data_dir and network membership).
+    if let Ok(p) = std::env::var("LUCI_CONFIG_PATH") {
+        if !p.is_empty() {
+            return PathBuf::from(p);
+        }
+    }
     default_config_dir().join("config.json")
 }
 
@@ -220,4 +203,34 @@ fn default_data_dir() -> PathBuf {
     dirs::data_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join(APP_NAME)
+}
+
+#[cfg(windows)]
+fn restrict_windows_acl(path: &std::path::Path) {
+    // Best effort: keep the file readable/writable only by the current user.
+    let user = std::env::var("USERNAME").unwrap_or_default();
+    if user.is_empty() { return; }
+    let _ = std::process::Command::new("icacls")
+        .arg(path)
+        .arg("/inheritance:r")
+        .arg("/grant:r")
+        .arg(format!("{}:(R,W)", user))
+        .output();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_config_with_utf8_bom() {
+        let json = serde_json::to_string(&Config::default()).unwrap();
+        let with_bom = format!("\u{feff}{}", json);
+        assert!(Config::from_json_str(&with_bom).is_ok());
+    }
+
+    #[test]
+    fn rejects_malformed_config() {
+        assert!(Config::from_json_str("{ not json").is_err());
+    }
 }

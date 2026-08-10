@@ -613,9 +613,34 @@ fn spawn_daemon_process(port: u16, hidden: bool) -> anyhow::Result<()> {
 }
 
 async fn run_internal_daemon(_port: u16, hidden: bool) -> anyhow::Result<()> {
-    let config = Config::load()?;
-    config.ensure_dirs()?;
-    let daemon = lucid::daemon::Daemon::new(config).await?;
+    let log_err = |msg: String| {
+        if let Ok(cfg) = Config::load() {
+            let _ = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(cfg.data_dir().join("lucid.log"))
+                .and_then(|mut f| std::io::Write::write_all(&mut f, msg.as_bytes()));
+        }
+    };
+    let config = match Config::load() {
+        Ok(c) => c,
+        Err(e) => {
+            log_err(format!("config load failed: {:#}\n", e));
+            return Err(e);
+        }
+    };
+    if let Err(e) = config.ensure_dirs() {
+        log_err(format!("ensure_dirs failed: {:#}\n", e));
+        return Err(e);
+    }
+    let daemon = match lucid::daemon::Daemon::new(config.clone()).await {
+        Ok(d) => d,
+        Err(e) => {
+            // Hidden daemon has no console; record why it died so `lucid.log` is diagnosable.
+            log_err(format!("daemon startup failed: {:#}\n", e));
+            return Err(e);
+        }
+    };
 
     #[cfg(windows)]
     if hidden {

@@ -1,7 +1,134 @@
 use anyhow::{Context, Result};
 use rcgen::{CertificateParams, KeyPair};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+/// Trust-on-first-use pinning for node-to-node certificates.
+///
+/// Every node self-signs its own certificate, so there is no CA to validate
+/// against. The first certificate seen for an address is accepted and pinned;
+/// a different certificate for the same address is then rejected.
+///
+/// shortcut: the very first connection to a peer is unauthenticated — an
+/// on-path attacker on the local network can pin their own certificate first.
+/// Upgrade to carrying the fingerprint inside the invite code when invites are
+/// handed out over an untrusted channel.
+#[derive(Debug)]
+pub struct PeerVerifier {
+    peer: String,
+    expected: Option<String>,
+    store: Arc<Mutex<HashMap<String, String>>>,
+    path: PathBuf,
+    algs: rustls::crypto::WebPkiSupportedAlgorithms,
+}
+
+impl PeerVerifier {
+    fn new(peer: &str, expected: Option<String>, store: Arc<Mutex<HashMap<String, String>>>, path: PathBuf) -> Self {
+        Self {
+            peer: peer.to_string(),
+            expected,
+            store,
+            path,
+            algs: rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        }
+    }
+
+    /// True when `fingerprint` may be used for `peer`, pinning it on first sight.
+    fn accept(&self, fingerprint: &str) -> bool {
+        if let Some(expected) = &self.expected {
+            if fingerprint != expected {
+                return false;
+            }
+            // Remember verified fingerprint so later no-fingerprint connects
+            // can still pin to the same host.
+            let mut store = self.store.lock().unwrap();
+            if store.get(&self.peer) != Some(&fingerprint.to_string()) {
+                store.insert(self.peer.clone(), fingerprint.to_string());
+                let json = serde_json::to_string(&*store).unwrap_or_default();
+                let _ = std::fs::write(&self.path, json);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o600));
+                }
+                #[cfg(windows)]
+                {
+                    restrict_windows_acl(&self.path);
+                }
+            }
+            return true;
+        }
+        let mut store = self.store.lock().unwrap();
+        match store.get(&self.peer) {
+            Some(pinned) if pinned != fingerprint => false,
+            Some(_) => true,
+            None => {
+                store.insert(self.peer.clone(), fingerprint.to_string());
+                let json = serde_json::to_string(&*store).unwrap_or_default();
+                let _ = std::fs::write(&self.path, json);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o600));
+                }
+                #[cfg(windows)]
+                {
+                    restrict_windows_acl(&self.path);
+                }
+                tracing::info!("Pinned TLS certificate for peer {}", self.peer);
+                true
+            }
+        }
+    }
+}
+
+impl rustls::client::danger::ServerCertVerifier for PeerVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        // Every peer certificate carries the "luci-node.local" SAN and the
+        // fingerprint pin below is the real identity check, so the name is
+        // not checked again here.
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        use sha2::{Digest, Sha256};
+        let fingerprint = hex::encode(Sha256::digest(end_entity.as_ref()));
+        if self.accept(&fingerprint) {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        } else {
+            Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::ApplicationVerificationFailure,
+            ))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algs)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algs)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.algs.supported_schemes()
+    }
+}
 
 /// TLS configuration for a Luci node
 #[derive(Clone)]
@@ -72,12 +199,18 @@ impl TlsConfig {
         std::fs::write(&self.key_path, key_pem)
             .context("Failed to write private key")?;
 
-        // Set restrictive permissions on key (Unix only)
+        // Set restrictive permissions on key/cert material.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let perms = std::fs::Permissions::from_mode(0o600);
             std::fs::set_permissions(&self.key_path, perms)?;
+            let _ = std::fs::set_permissions(&self.cert_path, std::fs::Permissions::from_mode(0o644));
+        }
+        #[cfg(windows)]
+        {
+            restrict_windows_acl(&self.key_path);
+            restrict_windows_acl(&self.cert_path);
         }
 
         tracing::info!("Generated self-signed TLS certificate at {:?}", self.cert_path);
@@ -97,23 +230,25 @@ impl TlsConfig {
         Ok(config)
     }
 
-    /// Load the TLS client config
-    pub fn load_client_config(&self) -> Result<rustls::ClientConfig> {
-        let mut root_store = rustls::RootCertStore::empty();
+    /// Load a client config that pins `peer`'s certificate on first use.
+    ///
+    /// Pinned fingerprints live next to the node certificate in `peers.json`.
+    pub fn load_pinned_client_config(&self, peer: &str, expected_fingerprint: Option<&str>) -> Result<rustls::ClientConfig> {
+        let path = self.cert_path.parent().context("Invalid cert path")?.join("peers.json");
+        let store: HashMap<String, String> = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
 
-        // Load our CA or self-signed cert as trusted
-        let certs = self.load_certs()?;
-        for cert in &certs {
-            root_store
-                .add(cert.clone())
-                .context("Failed to add cert to root store")?;
-        }
-
-        let config = rustls::ClientConfig::builder()
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
-
-        Ok(config)
+        Ok(rustls::ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(PeerVerifier::new(
+                peer,
+                expected_fingerprint.map(|s| s.to_string()),
+                Arc::new(Mutex::new(store)),
+                path,
+            )))
+            .with_no_client_auth())
     }
 
     /// Load certificates from disk
@@ -161,6 +296,19 @@ impl TlsConfig {
 }
 
 /// Simple base64 encoder
+#[cfg(windows)]
+fn restrict_windows_acl(path: &std::path::Path) {
+    // Best effort: keep the file readable/writable only by the current user.
+    let user = std::env::var("USERNAME").unwrap_or_default();
+    if user.is_empty() { return; }
+    let _ = std::process::Command::new("icacls")
+        .arg(path)
+        .arg("/inheritance:r")
+        .arg("/grant:r")
+        .arg(format!("{}:(R,W)", user))
+        .output();
+}
+
 fn base64_encode(data: &[u8]) -> String {
     const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut result = String::new();

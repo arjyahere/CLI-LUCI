@@ -123,20 +123,15 @@ impl IpcServer {
 
         let request: IpcRequest = serde_json::from_slice(&msg_buf)?;
 
-        // Validate auth token (IPC server binds to 127.0.0.1 only, so this is defense-in-depth)
-        match &request.auth_token {
-            Some(token) => {
-                if token != &config.auth_token {
-                    let response = IpcResponse::error("Invalid auth token".to_string());
-                    Self::send_response(&mut stream, &response).await?;
-                    return Ok(());
-                }
-            }
-            None => {
-                tracing::debug!(
-                    "IPC request without auth_token from localhost - allowing (localhost-only)"
-                );
-            }
+        // The IPC port binds to 127.0.0.1, but any local process (or any
+        // local user — localhost TCP has no per-user isolation) can reach it.
+        // Require the token from config.json so only the owner can drive this
+        // daemon; clients attach it automatically in IpcRequest::new.
+        if request.auth_token.as_deref() != Some(config.auth_token.as_str()) {
+            tracing::warn!("IPC request with missing or invalid auth token rejected");
+            let response = IpcResponse::error("Invalid or missing auth token".to_string());
+            Self::send_response(&mut stream, &response).await?;
+            return Ok(());
         }
 
         // Handle command
@@ -308,7 +303,7 @@ impl IpcServer {
                 }
 
                 let job_type: JobType = job_type.parse().unwrap_or(JobType::Custom);
-                
+
                 let requirements = JobRequirements {
                     min_ram_bytes: ram.unwrap_or(1024 * 1024 * 1024),
                     min_cpu_cores: cpu.unwrap_or(1),
@@ -329,42 +324,10 @@ impl IpcServer {
                 }
                 job.args = args;
 
-                let mut state_guard = state.write().await;
-                
-                // Find best node using scheduler
-                let mut best_node = None;
-                let mut best_score = -1.0;
-
-                for node in state_guard.nodes.values() {
-                    if let Some(resources) = &node.resources {
-                        if resources.memory.available_bytes >= job.requirements.min_ram_bytes
-                            && resources.cpu.cores >= job.requirements.min_cpu_cores
-                        {
-                            let score = node.score();
-                            if score > best_score {
-                                best_score = score;
-                                best_node = Some(node.info.node_id.clone());
-                            }
-                        }
-                    }
-                }
-
-                if let Some(node_id) = best_node {
-                    job.assigned_node = Some(node_id.clone());
-                    job.status = luci_common::JobStatus::Scheduled;
-                }
-
-                let job_id = job.id.clone();
-                let is_local = job.assigned_node.as_ref() == Some(&config.node_id);
-                state_guard.jobs.insert(job_id.clone(), job.clone());
-
-                // Actually submit to job manager for execution
-                if is_local {
-                    let working_dir = config.data_dir();
-                    if let Err(e) = state_guard.job_manager.submit_job(job, working_dir).await {
-                        tracing::error!("Failed to submit job {}: {}", job_id, e);
-                    }
-                }
+                // The daemon owns placement: it picks the node and dispatches
+                // locally or over the network. Scheduling here instead would
+                // drop any job the scheduler places on a remote node.
+                let job_id = daemon.submit_job(job).await;
 
                 IpcResponse::success(serde_json::json!({
                     "job_id": job_id.to_string(),
@@ -452,6 +415,39 @@ impl IpcServer {
             }
 
             IpcCommand::CancelJob { job_id } => {
+                let (assigned, local_known) = {
+                    let state_guard = state.read().await;
+                    let job_id_obj = luci_common::JobId::from(job_id.as_str());
+                    let assigned = state_guard.jobs.get(&job_id_obj).and_then(|j| j.assigned_node.clone());
+                    let local_known = state_guard.jobs.contains_key(&job_id_obj);
+                    (assigned, local_known)
+                };
+
+                // If the job runs on another node, tell that node to cancel it.
+                if let Some(ref node) = assigned {
+                    if node != &config.node_id {
+                        let node_key = node.to_string();
+                        let addr = daemon.network.peers.get(&node_key).map(|p| p.addr.to_string());
+                        let Some(addr) = addr else {
+                            return IpcResponse::error(format!("Cannot cancel: no address for node {}", node_key));
+                        };
+                        let msg = luci_protocol::ProtocolMessage::new(
+                            &config.node_id.to_string(),
+                            luci_protocol::MessageType::JobCancel,
+                            luci_protocol::Payload::JobCancel { job_id: job_id.clone() },
+                        );
+                        if let Err(e) = daemon.network.send_message_to_peer(&addr, &msg).await {
+                            return IpcResponse::error(format!("Failed to forward cancel to {}: {}", addr, e));
+                        }
+                        let mut state_guard = state.write().await;
+                        let job_id_obj = luci_common::JobId::from(job_id.as_str());
+                        if let Some(job) = state_guard.jobs.get_mut(&job_id_obj) {
+                            job.status = luci_common::JobStatus::Cancelled;
+                        }
+                        return IpcResponse::ok();
+                    }
+                }
+
                 let mut state_guard = state.write().await;
                 let job_id_obj = luci_common::JobId::from(job_id.as_str());
                 if let Err(e) = state_guard.job_manager.cancel_job(&job_id_obj).await {
@@ -632,32 +628,49 @@ impl IpcServer {
             }
 
             IpcCommand::SyncFiles { source_path, target_node } => {
-                let state_guard = state.read().await;
-
-                // Find target node
-                let target = state_guard.nodes.values()
-                    .find(|n| n.info.name == target_node || n.info.node_id.as_str() == target_node);
-
-                match target {
-                    Some(node) => {
-                        let node_id = node.info.node_id.to_string();
-                        let node_name = node.info.name.clone();
-                        drop(state_guard);
-
-                        // Count files in source
-                        let mut files_synced = 0u64;
-                        let mut bytes_synced = 0u64;
-                        if let Ok(entries) = std::fs::read_dir(&source_path) {
-                            for entry in entries.flatten() {
-                                if let Ok(meta) = entry.metadata() {
-                                    files_synced += 1;
-                                    bytes_synced += meta.len();
-                                }
-                            }
+                let (node_id, node_name, target_addr) = {
+                    let state_guard = state.read().await;
+                    let target = state_guard.nodes.values()
+                        .find(|n| n.info.name == target_node || n.info.node_id.as_str() == target_node);
+                    match target {
+                        Some(node) => {
+                            let node_id = node.info.node_id.to_string();
+                            // Prefer the address the peer announced (correct listen port).
+                            let addr = daemon.network.peers.get(&node_id)
+                                .map(|p| p.addr.to_string())
+                                .or_else(|| node.info.ip_address.as_ref().map(|ip| format!("{}:{}", ip, config.node_port)));
+                            (node_id, node.info.name.clone(), addr)
                         }
+                        None => {
+                            return IpcResponse::error(format!("Node '{}' not found", target_node));
+                        }
+                    }
+                };
 
-                        tracing::info!("Synced {} files to node {} ({})", files_synced, node_name, node_id);
+                let Some(target_addr) = target_addr else {
+                    return IpcResponse::error(format!("No network address known for node '{}'. Make sure it has joined.", node_name));
+                };
 
+                // Count files from the same manifest the transfer uses.
+                let (files_synced, bytes_synced) = match crate::daemon::file_sync::FileTransferManager::build_manifest(std::path::Path::new(&source_path)).await {
+                    Ok(entries) => (
+                        entries.len() as u64,
+                        entries.iter().map(|e| e.size).sum::<u64>(),
+                    ),
+                    Err(e) => {
+                        return IpcResponse::error(format!("Failed to read files to sync: {}", e));
+                    }
+                };
+
+                match daemon.sync_files(&source_path, &target_addr, &source_path).await {
+                    Ok(()) => {
+                        let mut state_guard = state.write().await;
+                        state_guard.synced_folders.push(crate::daemon::SyncedFolder {
+                            source_path: source_path.clone(),
+                            target_node: node_name.clone(),
+                            files_synced,
+                            last_sync: chrono::Utc::now(),
+                        });
                         IpcResponse::success(serde_json::json!({
                             "target_node": node_name,
                             "node_id": node_id,
@@ -665,7 +678,7 @@ impl IpcServer {
                             "bytes_synced": bytes_synced,
                         }))
                     }
-                    None => IpcResponse::error(format!("Node '{}' not found", target_node)),
+                    Err(e) => IpcResponse::error(format!("Sync failed: {}", e)),
                 }
             }
 
@@ -673,44 +686,67 @@ impl IpcServer {
                 let state_guard = state.read().await;
                 let folders: Vec<serde_json::Value> = state_guard.synced_folders.iter().map(|f| {
                     serde_json::json!({
-                        "source": f.source_path,
-                        "target": f.target_node,
+                        "source_path": f.source_path,
+                        "target_node": f.target_node,
                         "files_synced": f.files_synced,
                         "last_sync": f.last_sync.format("%Y-%m-%d %H:%M:%S").to_string(),
                     })
                 }).collect();
 
                 IpcResponse::success(serde_json::json!({
-                    "folders": folders,
+                    "synced_folders": folders,
                 }))
             }
 
             IpcCommand::StartProxy { listen_port, target_nodes } => {
-                let mut state_guard = state.write().await;
+                let mut handle_guard = daemon.proxy_handle.lock().await;
+                if let Some(existing) = handle_guard.as_ref() {
+                    if !existing.is_finished() {
+                        return IpcResponse::error("Proxy is already running".to_string());
+                    }
+                }
 
-                let targets: Vec<serde_json::Value> = target_nodes.iter().filter_map(|t| {
-                    state_guard.nodes.values()
-                        .find(|n| n.info.name == *t || n.info.node_id.as_str() == *t)
-                        .map(|n| {
-                            let addr = format!("{}:8080", n.info.ip_address.as_deref().unwrap_or("127.0.0.1"));
-                            serde_json::json!({
+                let mut addrs: Vec<String> = Vec::new();
+                let mut targets: Vec<serde_json::Value> = Vec::new();
+                {
+                    let state_guard = state.read().await;
+                    for t in &target_nodes {
+                        // Allow raw "ip:port" targets as well as node names/ids.
+                        if t.parse::<std::net::SocketAddr>().is_ok() {
+                            addrs.push(t.clone());
+                            targets.push(serde_json::json!({"address": t, "node_id": t, "weight": 1}));
+                            continue;
+                        }
+                        if let Some(n) = state_guard.nodes.values().find(|n| n.info.name == *t || n.info.node_id.as_str() == *t) {
+                            let host = n.info.ip_address.clone().unwrap_or_else(|| "127.0.0.1".to_string());
+                            let addr = format!("{}:8080", host); // default backend port; pass ip:port explicitly to override
+                            addrs.push(addr.clone());
+                            targets.push(serde_json::json!({
                                 "address": addr,
                                 "node_id": n.info.node_id.to_string(),
                                 "weight": 1,
-                            })
-                        })
-                }).collect();
+                            }));
+                        }
+                    }
+                }
 
+                if addrs.is_empty() {
+                    return IpcResponse::error("No valid targets. Use node names or ip:port addresses.".to_string());
+                }
+
+                let handle = crate::daemon::proxy::start_proxy_task(listen_port, addrs.clone(), state.clone());
+                *handle_guard = Some(handle);
+
+                let mut state_guard = state.write().await;
                 state_guard.proxy_state = Some(crate::daemon::ProxyState {
                     listen_port,
-                    targets: target_nodes.to_vec(),
+                    targets: addrs,
                     running: true,
                     total_requests: 0,
                     total_errors: 0,
                 });
 
                 tracing::info!("Started reverse proxy on port {} with {} targets", listen_port, targets.len());
-
                 IpcResponse::success(serde_json::json!({
                     "listen_port": listen_port,
                     "targets": targets,
@@ -718,6 +754,10 @@ impl IpcServer {
             }
 
             IpcCommand::StopProxy => {
+                let mut handle_guard = daemon.proxy_handle.lock().await;
+                if let Some(handle) = handle_guard.take() {
+                    handle.abort();
+                }
                 let mut state_guard = state.write().await;
                 if let Some(ref mut proxy) = state_guard.proxy_state {
                     proxy.running = false;

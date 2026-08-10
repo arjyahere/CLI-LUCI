@@ -27,7 +27,8 @@ impl LuciClient {
 
     /// Send a command to the daemon.
     pub fn send_command(&self, command: IpcCommand) -> Result<IpcResponse> {
-        let request = IpcRequest::new(command);
+        let mut request = IpcRequest::new(command);
+        request.auth_token = Some(luci_common::Config::load().map(|c| c.auth_token).unwrap_or_default());
         let request_json = serde_json::to_string(&request)?;
 
         let addr = format!("{}:{}", self.host, self.port);

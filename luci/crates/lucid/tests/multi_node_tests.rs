@@ -87,6 +87,8 @@ fn test_multi_node_announce() {
             os: "windows".to_string(),
             arch: "x86_64".to_string(),
             capabilities: vec!["gpu".to_string(), "memory".to_string()],
+            node_port: 9528,
+            protocol_version: 0,
         },
     );
 
@@ -281,6 +283,8 @@ fn test_multi_node_join_request() {
             hostname: "WORKSTATION-XYZ".to_string(),
             os: "linux".to_string(),
             arch: "x86_64".to_string(),
+            node_port: 9528,
+            protocol_version: 0,
         },
     );
 

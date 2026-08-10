@@ -12,6 +12,5 @@ tokio-util.workspace = true
 anyhow.workspace = true
 chrono.workspace = true
 uuid.workspace = true
-blake3.workspace = true
 hex.workspace = true
 tokio.workspace = true

@@ -107,11 +107,21 @@ pub async fn execute(client: &IpcClient, config: RunConfig) -> Result<()> {
     println!("  {}{}+{}+{}", display::DIM, display::BOLD, "-".repeat(box_width), display::RESET);
     println!();
 
+    // The daemon that runs the job may be another machine where this path does
+    // not exist, so ship the script text along with it. Guarded by size: this
+    // is for scripts, not datasets (binary files fall back to path-only).
+    let script_content = match std::fs::metadata(&config.script) {
+        Ok(m) if m.is_file() && m.len() < 1_000_000 => {
+            std::fs::read_to_string(&config.script).ok()
+        }
+        _ => None,
+    };
+
     let response = client.send(IpcCommand::RunJob {
         name: config.script.clone(),
         job_type,
         script_path: Some(config.script),
-        script_content: None,
+        script_content,
         args: config.args,
         ram: ram_bytes,
         cpu: config.cpu,

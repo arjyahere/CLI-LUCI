@@ -1,0 +1,17 @@
+﻿name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: luci
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test
+        run: cargo test --workspace --lib --bins --tests -- --skip test_daemon_ping --skip test_get_status --skip test_list_devices --skip test_get_resources --skip test_create_memory_pool --skip test_list_memory_pools

@@ -1,20 +1,23 @@
 use anyhow::Result;
-use luci_common::{IpcCommand, IpcRequest, IpcResponse};
+use luci_common::{Config, IpcCommand, IpcRequest, IpcResponse};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
 pub struct IpcClient {
     port: u16,
+    auth_token: String,
 }
 
 impl IpcClient {
     pub fn new(port: u16) -> Self {
-        Self { port }
+        let auth_token = Config::load().map(|c| c.auth_token).unwrap_or_default();
+        Self { port, auth_token }
     }
 
     pub fn send(&self, command: IpcCommand) -> Result<IpcResponse> {
-        let request = IpcRequest::new(command);
+        let mut request = IpcRequest::new(command);
+        request.auth_token = Some(self.auth_token.clone());
         let request_json = serde_json::to_string(&request)?;
 
         let addr = format!("127.0.0.1:{}", self.port);

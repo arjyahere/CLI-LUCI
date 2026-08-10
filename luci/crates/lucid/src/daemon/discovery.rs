@@ -125,17 +125,6 @@ impl DiscoveryService {
     pub async fn get_known_peers(&self) -> Vec<DiscoveryMessage> {
         self.known_nodes.read().await.clone()
     }
-
-    pub async fn remove_stale_peers(&self, timeout_secs: u64) {
-        let mut known = self.known_nodes.write().await;
-        let cutoff = Utc::now() - chrono::Duration::seconds(timeout_secs as i64);
-        let before_count = known.len();
-        known.retain(|node| node.last_seen > cutoff);
-        let removed = before_count - known.len();
-        if removed > 0 {
-            tracing::info!("Removed {} stale peers (timeout: {}s)", removed, timeout_secs);
-        }
-    }
 }
 
 fn get_local_ip_addresses() -> Vec<String> {

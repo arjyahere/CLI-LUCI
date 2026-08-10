@@ -8,6 +8,8 @@ use tokio::sync::RwLock;
 /// Callback type for job completion notifications
 pub type JobCompletionCallback = Arc<dyn Fn(JobId, bool, String) + Send + Sync>;
 
+/// Tracks jobs and results; every handle shares the same underlying maps.
+#[derive(Clone)]
 pub struct JobManager {
     executor: Arc<DistributedExecutor>,
     jobs: Arc<RwLock<HashMap<JobId, Job>>>,
@@ -37,14 +39,9 @@ impl JobManager {
 
     /// Clone this JobManager with a new completion callback
     pub fn clone_with_callback(&self, callback: JobCompletionCallback) -> Self {
-        Self {
-            executor: self.executor.clone(),
-            jobs: self.jobs.clone(),
-            results: self.results.clone(),
-            metrics: self.metrics.clone(),
-            persistence: self.persistence.clone(),
-            completion_callback: Some(callback),
-        }
+        let mut clone = self.clone();
+        clone.completion_callback = Some(callback);
+        clone
     }
 
     pub fn with_persistence(mut self, persistence: JobCache) -> Self {

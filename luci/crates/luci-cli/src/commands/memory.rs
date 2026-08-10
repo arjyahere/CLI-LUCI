@@ -14,11 +14,12 @@ pub async fn create(client: &IpcClient, name: &str, size_gb: f64) -> Result<()> 
     if let Some(payload) = response.payload() {
         let pool_id = payload["id"].as_str().unwrap_or("unknown");
 
-        display::print_success(&format!("Memory pool '{}' created!", name));
+        display::print_success(&format!("Memory pool '{}' created (local record only).", name));
         println!();
         println!("  {}Name:{}      {}{}{}", display::DIM, display::RESET, display::MAGENTA, name, display::RESET);
         println!("  {}Pool ID:{}   {}{}{}", display::DIM, display::RESET, display::BRIGHT_CYAN, pool_id, display::RESET);
         println!("  {}Size:{}      {}{:.1} GB{}", display::DIM, display::RESET, display::BRIGHT_GREEN, size_gb, display::RESET);
+        println!("  {}Note:{}      {}This pool is local bookkeeping only; distributed memory is not active yet.{}", display::DIM, display::RESET, display::YELLOW, display::RESET);
         println!();
     } else if let Some(msg) = response.error_message() {
         display::print_error(msg);

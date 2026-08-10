@@ -24,7 +24,7 @@ Luci is a distributed runtime that makes multiple devices work as ONE machine. C
 
 ## Current Status
 
-> **v0.1.0 — All core vision features implemented. Distributed memory, GPU pooling, file sync, state sync, node auth, sandboxing, metrics, tracing, and SDKs complete. 102+ tests passing.**
+> **v0.1.0 (alpha).** Works today on a trusted LAN/VPN: create/join a network, see devices/resources, run a script on another node, sync files, basic logs/proxy. Limits: first join trusts the first certificate it sees (TOFU), remote scripts larger than 1 MB must be synced first, distributed memory is local bookkeeping only, and mixed old/new versions should be upgraded together.
 
 | Component | Status |
 |-----------|--------|
