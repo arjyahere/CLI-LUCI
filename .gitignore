@@ -37,3 +37,7 @@ coverage/
 # Built binaries
 dist/
 
+# Agent skills (created locally)
+.agents/
+skills-lock.json
+
