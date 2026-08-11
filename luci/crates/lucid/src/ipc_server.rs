@@ -159,8 +159,8 @@ impl IpcServer {
                 IpcResponse::success(payload)
             }
 
-            IpcCommand::JoinNetwork { invite_code } => {
-                match daemon.join_network(&invite_code).await {
+            IpcCommand::JoinNetwork { invite_code, allow_insecure } => {
+                match daemon.join_network(&invite_code, allow_insecure).await {
                     Ok(()) => {
                         let payload = serde_json::json!({
                             "success": true,
@@ -711,22 +711,24 @@ impl IpcServer {
                 {
                     let state_guard = state.read().await;
                     for t in &target_nodes {
-                        // Allow raw "ip:port" targets as well as node names/ids.
+                        // Require explicit ip:port targets to avoid guessing service ports.
                         if t.parse::<std::net::SocketAddr>().is_ok() {
                             addrs.push(t.clone());
                             targets.push(serde_json::json!({"address": t, "node_id": t, "weight": 1}));
                             continue;
                         }
-                        if let Some(n) = state_guard.nodes.values().find(|n| n.info.name == *t || n.info.node_id.as_str() == *t) {
-                            let host = n.info.ip_address.clone().unwrap_or_else(|| "127.0.0.1".to_string());
-                            let addr = format!("{}:8080", host); // default backend port; pass ip:port explicitly to override
-                            addrs.push(addr.clone());
-                            targets.push(serde_json::json!({
-                                "address": addr,
-                                "node_id": n.info.node_id.to_string(),
-                                "weight": 1,
-                            }));
+                        if let Some((name, port)) = t.rsplit_once(':') {
+                            if port.parse::<u16>().is_ok() {
+                                if let Some(n) = state_guard.nodes.values().find(|n| n.info.name == name || n.info.node_id.as_str() == name) {
+                                    let host = n.info.ip_address.clone().unwrap_or_else(|| "127.0.0.1".to_string());
+                                    let addr = format!("{}:{}", host, port);
+                                    addrs.push(addr.clone());
+                                    targets.push(serde_json::json!({"address": addr, "node_id": n.info.node_id.to_string(), "weight": 1}));
+                                    continue;
+                                }
+                            }
                         }
+                        return IpcResponse::error(format!("Target '{}' must be ip:port or node-name:port (no default port guessed).", t));
                     }
                 }
 

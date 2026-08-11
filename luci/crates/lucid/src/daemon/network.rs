@@ -221,16 +221,28 @@ impl NetworkManager {
         state: &Arc<RwLock<DaemonState>>,
         network: &NetworkManager,
     ) -> Option<ProtocolMessage> {
-        // Identity hint only: node IP can change (DHCP/reconnect). Do not block
-        // by IP here; JoinRequest/Announce and cert pinning handle trust.
+        // Allow IP change only for handshake messages; otherwise reject
+        // mismatched sender_id/IP claims.
         if let Some(existing) = peers.get(&message.sender_id) {
             if existing.addr.ip() != addr.ip() {
-                tracing::debug!(
-                    "Peer {} changed IP {} -> {} (accepting message)",
-                    message.sender_id,
-                    existing.addr.ip(),
-                    addr.ip()
-                );
+                let handshake = matches!(message.payload, Payload::JoinRequest { .. } | Payload::Announce { .. });
+                if handshake {
+                    tracing::info!(
+                        "Peer {} changed IP {} -> {} (handshake)",
+                        message.sender_id,
+                        existing.addr.ip(),
+                        addr.ip()
+                    );
+                } else {
+                    tracing::warn!(
+                        "Rejecting {:?} from {} claiming node {} (known ip {})",
+                        message.msg_type,
+                        addr,
+                        message.sender_id,
+                        existing.addr.ip()
+                    );
+                    return None;
+                }
             }
         }
 

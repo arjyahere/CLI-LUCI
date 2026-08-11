@@ -9,7 +9,6 @@ pub mod network;
 pub mod proxy;
 pub mod resource;
 pub mod scheduler;
-pub mod web_dashboard;
 
 use anyhow::{Context, Result};
 use luci_common::{
@@ -771,9 +770,12 @@ impl Daemon {
         (network_id.to_string(), invite_code)
     }
 
-    pub async fn join_network(&self, invite_code: &str) -> Result<(), String> {
+    pub async fn join_network(&self, invite_code: &str, allow_insecure: bool) -> Result<(), String> {
         let parsed_code = InviteCode::decode(invite_code)
             .map_err(|e| format!("Invalid invite code: {}", e))?;
+        if parsed_code.fingerprint().is_none() && !allow_insecure {
+            return Err("Invite code has no host fingerprint. Use a fresh invite from /create, or pass --insecure for a trusted LAN only.".to_string());
+        }
         let host_addr = parsed_code.addr().map(|s| s.to_string());
 
         use std::collections::hash_map::DefaultHasher;
@@ -1200,6 +1202,10 @@ impl Daemon {
         // Build manifest of local files
         let files = file_sync::FileTransferManager::build_manifest(source).await
             .map_err(|e| format!("Failed to build manifest: {}", e))?;
+        let total_bytes: u64 = files.iter().map(|f| f.size).sum();
+        if total_bytes > 20 * 1024 * 1024 {
+            return Err("Sync too large (>20 MB total). Sync a smaller folder.".to_string());
+        }
 
         if files.is_empty() {
             tracing::info!("No files to sync from {}", source_path);

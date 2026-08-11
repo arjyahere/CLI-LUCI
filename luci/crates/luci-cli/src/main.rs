@@ -48,6 +48,9 @@ enum Commands {
     Join {
         /// Invite code from the network creator
         invite_code: String,
+        /// Allow join without fingerprint (trusted LAN only)
+        #[arg(long)]
+        insecure: bool,
     },
 
     /// Leave the current network
@@ -366,7 +369,7 @@ async fn run() -> anyhow::Result<i32> {
 async fn dispatch_command(cmd: Commands, client: &IpcClient, _port: u16) -> anyhow::Result<i32> {
     let result: anyhow::Result<()> = match cmd {
         Commands::Create { name } => commands::create::execute(client, &name).await,
-        Commands::Join { invite_code } => commands::join::execute(client, &invite_code).await,
+        Commands::Join { invite_code, insecure } => commands::join::execute(client, &invite_code, insecure).await,
         Commands::Leave { name } => commands::leave::execute(client, name.as_deref()).await,
         Commands::Devices { watch } => commands::devices::execute(client, watch).await,
         Commands::Device { name } => commands::device::execute(client, &name).await,

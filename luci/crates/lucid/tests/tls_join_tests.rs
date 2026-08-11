@@ -155,8 +155,9 @@ async fn tls_join_is_bidirectional() {
         invite_str
     );
 
+    let fp = invite.fingerprint().expect("invite must carry fingerprint");
     guest
-        .join_network(&format!("{}@127.0.0.1:{}", invite.code_part(), host.config.node_port))
+        .join_network(&format!("{}@127.0.0.1:{}#{}", invite.code_part(), host.config.node_port, fp), false)
         .await
         .expect("guest must join the host");
 

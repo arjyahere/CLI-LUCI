@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 pub enum IpcCommand {
     // Network management
     CreateNetwork { name: String },
-    JoinNetwork { invite_code: String },
+    JoinNetwork { invite_code: String, #[serde(default)] allow_insecure: bool },
     LeaveNetwork { name: Option<String> },
     ListNetworks,
 
