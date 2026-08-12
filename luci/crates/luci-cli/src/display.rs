@@ -192,7 +192,7 @@ pub fn format_job_status(status: &str) -> String {
         "cancelled" | "canceled" => format!("{}{}* Cancelled{}", YELLOW, BOLD, RESET),
         "scheduled" => format!("{}{}o Scheduled{}", BLUE, BOLD, RESET),
         "pending" | "transferring" => format!("{}{}o Pending{}", GRAY, BOLD, RESET),
-        _ => format!("{}{}* {}{}", GRAY, BOLD, status, RESET),
+        _ => format!("{}{}? {}{}", GRAY, BOLD, status, RESET),
     }
 }
 

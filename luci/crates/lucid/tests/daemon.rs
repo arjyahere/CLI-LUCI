@@ -35,77 +35,61 @@ fn daemon_port() -> u16 {
     Config::load().unwrap_or_default().daemon_port
 }
 
+fn require_daemon(port: u16) -> bool {
+    if TcpStream::connect(format!("127.0.0.1:{}", port)).is_err() {
+        eprintln!("skipping: daemon not running on port {}", port);
+        return false;
+    }
+    true
+}
+
 #[test]
 fn test_daemon_ping() {
     let port = daemon_port();
+    if !require_daemon(port) { return; }
     let response = send_request(port, IpcCommand::Ping);
-    match response {
-        Some(r) => assert!(r.is_success()),
-        None => {
-            panic!("Daemon not running on port {}", port);
-        }
-    }
+    assert!(response.expect("daemon response").is_success());
 }
 
 #[test]
 fn test_get_status() {
     let port = daemon_port();
+    if !require_daemon(port) { return; }
     let response = send_request(port, IpcCommand::GetDaemonStatus);
-    match response {
-        Some(r) => assert!(r.is_success()),
-        None => {
-            panic!("Daemon not running on port {}", port);
-        }
-    }
+    assert!(response.expect("daemon response").is_success());
 }
 
 #[test]
 fn test_list_devices() {
     let port = daemon_port();
+    if !require_daemon(port) { return; }
     let response = send_request(port, IpcCommand::ListDevices);
-    match response {
-        Some(r) => assert!(r.is_success()),
-        None => {
-            panic!("Daemon not running on port {}", port);
-        }
-    }
+    assert!(response.expect("daemon response").is_success());
 }
 
 #[test]
 fn test_get_resources() {
     let port = daemon_port();
+    if !require_daemon(port) { return; }
     let response = send_request(port, IpcCommand::GetResources);
-    match response {
-        Some(r) => assert!(r.is_success()),
-        None => {
-            panic!("Daemon not running on port {}", port);
-        }
-    }
+    assert!(response.expect("daemon response").is_success());
 }
 
 #[test]
 fn test_create_memory_pool() {
     let port = daemon_port();
+    if !require_daemon(port) { return; }
     let response = send_request(port, IpcCommand::CreateMemoryPool {
         name: "test-pool".to_string(),
         size_gb: 8.0,
     });
-    match response {
-        Some(r) => assert!(r.is_success()),
-        None => {
-            panic!("Daemon not running on port {}", port);
-        }
-    }
+    assert!(response.expect("daemon response").is_success());
 }
 
 #[test]
 fn test_list_memory_pools() {
     let port = daemon_port();
+    if !require_daemon(port) { return; }
     let response = send_request(port, IpcCommand::ListMemoryPools);
-    match response {
-        Some(r) => assert!(r.is_success()),
-        None => {
-            panic!("Daemon not running on port {}", port);
-        }
-    }
+    assert!(response.expect("daemon response").is_success());
 }

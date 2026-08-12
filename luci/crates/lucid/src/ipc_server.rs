@@ -415,7 +415,7 @@ impl IpcServer {
             }
 
             IpcCommand::CancelJob { job_id } => {
-                let (assigned, local_known) = {
+                let (assigned, _local_known) = {
                     let state_guard = state.read().await;
                     let job_id_obj = luci_common::JobId::from(job_id.as_str());
                     let assigned = state_guard.jobs.get(&job_id_obj).and_then(|j| j.assigned_node.clone());

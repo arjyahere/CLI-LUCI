@@ -87,6 +87,7 @@ impl LuciClient {
     pub fn join_network(&self, invite_code: &str) -> Result<()> {
         let response = self.send_command(IpcCommand::JoinNetwork {
             invite_code: invite_code.to_string(),
+            allow_insecure: false,
         })?;
         match response {
             IpcResponse::Success { .. } => Ok(()),
